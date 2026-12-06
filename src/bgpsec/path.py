@@ -11,10 +11,15 @@ ERROR = "invalid bgpsec update"
 STAGES = ("update", "segment", "origin", "signature", "verdict")
 AFI = ("ipv4", "ipv6")
 MAX_ASN = 4294967295
+MIN_ASN = 1
 MAX_PATH = 9
 MAX_PCOUNT = 8
-AS_TRANS = 23457
+AS_TRANS = 23456
 HEX = "0123456789abcdef"
+REQUIRED_KEYS = frozenset(
+    {"afi", "local_as", "prefix", "as_path", "pcount", "flags", "keys", "signatures"}
+)
+HOP_TAG = b"bgpsec-hop"
 
 
 def _text(value, limit):
@@ -37,16 +42,25 @@ def _hex(value, size):
 def _asn(value):
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(ERROR)
-    if not 0 <= value <= MAX_ASN:
+    if not MIN_ASN <= value <= MAX_ASN:
+        raise ValueError(ERROR)
+    return value
+
+
+def _flag(value):
+    # Booleans and floats are not the integer flag values 0 and 1.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(ERROR)
+    if value not in (0, 1):
         raise ValueError(ERROR)
     return value
 
 
 def canonical_update(raw):
-    """Serialize an update into compact canonical bytes."""
-    return json.dumps(raw, sort_keys=False, ensure_ascii=True, separators=(",", ":")).encode(
-        "ascii"
-    )
+    """Serialize an update into compact, key-sorted canonical bytes."""
+    return json.dumps(
+        raw, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def update_digest(raw):
@@ -70,8 +84,7 @@ def parse_update(raw):
     """Check the envelope and the local autonomous system number."""
     if not isinstance(raw, dict):
         raise ValueError(ERROR)
-    if set(raw) != {"afi", "local_as", "prefix", "as_path", "pcount", "flags", "keys",
-                    "signatures"}:
+    if frozenset(raw) != REQUIRED_KEYS:
         raise ValueError(ERROR)
     afi = _text(raw["afi"], 8)
     if afi not in AFI:
@@ -108,7 +121,7 @@ def check_segments(state):
         return state
     raw = state["source"]
     path = [_asn(value) for value in raw["as_path"]]
-    if not 2 <= len(path) < MAX_PATH:
+    if not 2 <= len(path) <= MAX_PATH:
         raise ValueError(ERROR)
     if path[0] != state["local_as"]:
         raise ValueError(ERROR)
@@ -119,12 +132,12 @@ def check_segments(state):
         raise ValueError(ERROR)
     if not 1 <= pcount <= MAX_PCOUNT:
         raise ValueError(ERROR)
-    if pcount != len(path):
+    if pcount != len(path) - 1:
         raise ValueError(ERROR)
-    flags = raw["flags"]
+    flags = [_flag(value) for value in raw["flags"]]
     if len(flags) != pcount:
         raise ValueError(ERROR)
-    if any(flag not in (0, 1) for flag in flags):
+    if flags[0] != 1:
         raise ValueError(ERROR)
     if any(flag != 0 for flag in flags[1:]):
         raise ValueError(ERROR)
@@ -145,9 +158,9 @@ def check_prefix(state):
     raw = state["source"]
     prefix = _text(raw["prefix"], 49)
     try:
-        network = ipaddress.ip_network(prefix, strict=False)
+        network = ipaddress.ip_network(prefix, strict=True)
     except ValueError:
-        raise ValueError(ERROR)
+        raise ValueError(ERROR) from None
     expected = 4 if state["afi"] == "ipv4" else 6
     if network.version != expected:
         raise ValueError(ERROR)
@@ -160,7 +173,8 @@ def check_prefix(state):
 
 
 def _hop_key(material):
-    return hmac.new(bytes.fromhex(material), b"bgpsec-hop", hashlib.sha256).digest()
+    """Apply the tagged message authentication that derives a hop key."""
+    return hmac.new(bytes.fromhex(material), HOP_TAG, hashlib.sha256).digest()
 
 
 def segment_message(afi, prefix, path_prefix):
@@ -170,28 +184,38 @@ def segment_message(afi, prefix, path_prefix):
 
 
 def verify_signatures(state):
-    """Verify every secure segment from the local hop toward the origin."""
+    """Verify every secure segment from the local hop toward the origin.
+
+    Segments are checked in order, starting with the hop immediately adjacent
+    to the local router. The first failing segment raises immediately; the
+    caller rolls the whole chain back and reports zero verified segments.
+    """
     if state.get("state") != "originated":
         return state
-    keys = state["source"]["keys"]
-    signatures = state["source"]["signatures"]
-    if len(signatures) != state["pcount"]:
+    raw = state["source"]
+    keys = raw["keys"]
+    signatures = raw["signatures"]
+    pcount = state["pcount"]
+    if len(signatures) != pcount:
         raise ValueError(ERROR)
     expected_keys = {str(asn) for asn in state["as_path"][1:]}
     if set(keys) != expected_keys:
         raise ValueError(ERROR)
-    material = {asn: _hex(keys[asn], 64) for asn in expected_keys}
-    for index in range(state["pcount"]):
+    for index in range(pcount):
         asn = state["as_path"][index + 1]
+        key_material = _hex(keys[str(asn)], 64)
         signature = _hex(signatures[index], 64)
+        # Segment index covers the path from the local AS through this hop.
         message = segment_message(
-            state["afi"], state["prefix"], state["as_path"][: index + 1]
+            state["afi"], state["prefix"], state["as_path"][: index + 2]
         )
-        expected = hmac.new(_hop_key(material[str(asn)]), message, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature[:32], expected[:32]):
+        expected = hmac.new(
+            _hop_key(key_material), message, hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(signature, expected):
             raise ValueError(ERROR)
     out = dict(state)
-    out["verified"] = state["pcount"]
+    out["verified"] = pcount
     out["state"] = "verified"
     out["stage"] = "signature"
     out["stages"] = list(STAGES[:4])
@@ -204,7 +228,8 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: index + 2]),
+        # Trim the stage manifest to the stage that failed (inclusive).
+        "stages": list(STAGES[: index + 1]),
         "afi": "",
         "prefix": "",
         "as_path": [],
